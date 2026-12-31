@@ -9,6 +9,41 @@ NVMeFix is a set of patches for the Apple NVMe storage driver, IONVMeFamily.
 Its goal is to improve compatibility with non-Apple SSDs. It may be used both on Apple and non-Apple
 computers.
 
+In this fork: a gentler setup for the Samsung 970 family
+--------------------------------------------------------
+
+This is acidanthera's NVMeFix with changes for the Samsung 970 EVO, 970 EVO Plus, 970 PRO and PM981
+(PCI ID `144d:a808`). Other SSDs keep the usual NVMeFix settings.
+
+- **Fewer short stalls.** The deepest sleep of these drives (PS4) takes 8 ms to wake up from and saves 60 mW over
+  the one before it. On the charger it is left out. On battery the SSD enters it only after 2 seconds of quiet.
+- **The settings hold.** Power settings that fail are sent again, also after a wake.
+- **A calmer shutdown and wake.** NVMeFix sends nothing more to the SSD once macOS shuts down, and a controller that doesn't start
+  at a wake gets a second try, where macOS itself would panic.
+- **A way back.** If a start doesn't finish, the next one runs with Apple's driver alone. After two failed starts it stays
+  off until you run `sudo nvram -d nvmefix-guard`. This needs working NVRAM: without it, the kext stays off.
+- **A status line.** `ioreg -rc NVMeFix` shows what is on and what has failed.
+
+**Tested on:** Dell XPS 15 9550 with a 970 EVO Plus 500 GB (firmware 2B2QEXM7), macOS 26.7.4 and 26.7.5, in daily use since
+24 December 2026, with sleep and hibernation: no read or write errors, no failed settings.
+
+**Not tested yet:** the second try at a wake never had to run on the laptop, only in the tests with a simulated SSD
+(`python3 tests/run.py`). The other drives in the list have the same controller, but nobody has tried them. The version that ran on the laptop
+had another name for the NVRAM variable; every source file compiles, but the Xcode project hasn't been built in Xcode yet.
+
+**To use it,** build it like NVMeFix: open `NVMeFix.xcodeproj` with a debug [Lilu](https://github.com/acidanthera/Lilu) and
+[MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) in the project folder. Then replace your NVMeFix.kext with it, and don't load both.
+Your own limits still win: `ps-max-latency-us`, `ps-max-latency-us-ac` and `ps-max-latency-us-battery`.
+
+Much of this stands on [amane1234's fork](https://github.com/amane1234/NVMeFix), which has more features by now, such as support for SSDs
+without DRAM. If you have a different SSD, look there first.
+
+If you try it, please open an [issue](../../issues) and say which laptop, SSD and macOS version it worked on, or didn't.
+The changes were written with the help of Claude (an AI). License and credits are those of NVMeFix.
+
+What NVMeFix does
+-----------------
+
 The following features are implemented:
 
 - Autonomous Power State Transition to reduce idle power consumption of the controller.

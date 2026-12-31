@@ -68,6 +68,7 @@ struct pci_device_id {
 
 namespace NVMe {
 
+// The tables are in NVMeFixCoreRust/src/quirks.rs; these stay for a build with NVMEFIX_RUST=NO
 static constexpr struct pci_device_id nvme_id_table[] = {
 	{ 0x8086, 0x0953,
 		NVME_QUIRK_STRIPE_SIZE |
@@ -112,6 +113,15 @@ static constexpr struct pci_device_id nvme_id_table[] = {
 	{ 0x1cc1, 0x8201,   /* ADATA SX8200PNP 512GB */
 		NVME_QUIRK_NO_DEEPEST_PS |
 				NVME_QUIRK_IGNORE_DEV_SUBNQN, },
+	/* Power state quirks from later Linux nvme-pci tables */
+	{ 0x2646, 0x2262,   /* Kingston SKC2000 NVMe SSD */
+		NVME_QUIRK_NO_DEEPEST_PS, },
+	{ 0x1e49, 0x0021,   /* ZHITAI TiPro5000 NVMe SSD */
+		NVME_QUIRK_NO_DEEPEST_PS, },
+	{ 0x1e49, 0x0041,   /* ZHITAI TiPro7000 NVMe SSD */
+		NVME_QUIRK_NO_DEEPEST_PS, },
+	{ 0x025e, 0xf1ac,   /* Solidigm P44 Pro SSDPFKKW020X7 */
+		NVME_QUIRK_NO_DEEPEST_PS, },
 
 	/* Should be taken care of by IONVMeFamily */
 #if 0
@@ -142,9 +152,10 @@ static nvme_quirks check_vendor_combination_bug(uint32_t vendor, uint32_t device
 		auto ret = OSDynamicCast(OSData, platform->getProperty(name));
 	
 		if (ret && ret->getLength() > 0 && ret->getBytesNoCopy()) {
-			auto sz = min(ret->getLength(), sizeof(res));
+			// The data may or may not include a NUL: keep every byte and add one
+			auto sz = min(ret->getLength(), sizeof(res) - 1);
 			lilu_os_memcpy(res, ret->getBytesNoCopy(), sz);
-			res[sz - 1] = '\0';
+			res[sz] = '\0';
 			DBGLOG(Log::Quirks, "Found %s = %s", name, res);
 
 			return true;
@@ -160,10 +171,10 @@ static nvme_quirks check_vendor_combination_bug(uint32_t vendor, uint32_t device
 		uint64_t szRead {sizeof(res)};
 		auto status = ser->getVariable(name, &EfiRuntimeServices::LiluVendorGuid, &attr, &szRead, res);
 		if (status != EFI_SUCCESS)
-			DBGLOG(Log::Quirks, "Failed to find LiluVendorGuid:%s", name);
+			DBGLOG(Log::Quirks, "Failed to read an EFI OEM variable");
 		else {
 			res[min(sizeof(res) - 1, szRead)] = '\0';
-			DBGLOG(Log::Quirks, "Found LiluVendorGuid:%s = %s", name, res);
+			DBGLOG(Log::Quirks, "Found EFI OEM variable %s", res);
 		}
 		
 		return status == EFI_SUCCESS;
@@ -171,7 +182,8 @@ static nvme_quirks check_vendor_combination_bug(uint32_t vendor, uint32_t device
 	
 	auto getNVRAMProp = [](auto& storage, auto name, auto& res) {
 		uint32_t szRead {sizeof(res)};
-		auto data = storage.read(name, szRead);
+		// OpenCore writes the bare string, without the header Lilu's other options expect
+		auto data = storage.read(name, szRead, NVStorage::OptRaw);
 		if (!data) {
 			DBGLOG(Log::Quirks, "Failed to find LiluVendorGuid:%s", name);
 			return false;
@@ -191,25 +203,36 @@ static nvme_quirks check_vendor_combination_bug(uint32_t vendor, uint32_t device
 		foundProduct = getStrProp(platform, "OEMProduct", productName);
 		foundVendor = getStrProp(platform, "OEMVendor", vendorName);
 		foundBoard = getStrProp(platform, "OEMBoard", boardName);
-	} if (!foundProduct || !foundVendor || !foundBoard) {
+	}
+
+	// Each source only fills in what the earlier ones lacked
+	if (!foundProduct || !foundVendor || !foundBoard) {
 		DBGLOG(Log::Quirks, "Reading OEM info from NVRAM");
 
 		NVStorage storage;
 		if (storage.init()) {
-			foundProduct = getNVRAMProp(storage, "oem-product", productName);
-			foundVendor = getNVRAMProp(storage, "oem-vendor", vendorName);
-			foundBoard = getNVRAMProp(storage, "oem-board", boardName);
+			if (!foundProduct)
+				foundProduct = getNVRAMProp(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "oem-product"), productName);
+			if (!foundVendor)
+				foundVendor = getNVRAMProp(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "oem-vendor"), vendorName);
+			if (!foundBoard)
+				foundBoard = getNVRAMProp(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "oem-board"), boardName);
 
 			storage.deinit();
-		} else {
-			auto ser = EfiRuntimeServices::get();
-			if (!ser)
-				DBGLOG(Log::Quirks, "Failed to get EFI services");
-			else {
+		}
+	}
+
+	if (!foundProduct || !foundVendor || !foundBoard) {
+		auto ser = EfiRuntimeServices::get();
+		if (!ser)
+			DBGLOG(Log::Quirks, "Failed to get EFI services");
+		else {
+			if (!foundProduct)
 				foundProduct = getEFIProp(ser, u"oem-product", productName);
+			if (!foundVendor)
 				foundVendor = getEFIProp(ser, u"oem-vendor", vendorName);
+			if (!foundBoard)
 				foundBoard = getEFIProp(ser, u"oem-board", boardName);
-			}
 		}
 	}
 
@@ -327,6 +350,28 @@ static const struct nvme_core_quirk_entry core_quirks[] = {
 		"S5Z42105",
 		NVME_QUIRK_NO_DEEPEST_PS,
 	},
+	{
+		/*
+		 * This Kioxia CD6-V Series / HPE PE8030 device times out and
+		 * aborts I/O during any load, but more easily with discards
+		 * (TRIM).
+		 */
+		0x1e0f,
+		"KCD6XVUL6T40",
+		nullptr,
+		NVME_QUIRK_NO_APST,
+	},
+	{
+		/*
+		 * The external Samsung X5 SSD shares the PCI ID of the internal
+		 * 970 EVO Plus, so it is matched by model, and must not enter
+		 * the deepest power state.
+		 */
+		0x144d,
+		"Samsung Portable SSD X5",
+		nullptr,
+		NVME_QUIRK_NO_DEEPEST_PS,
+	},
 };
 
 template <size_t S>
@@ -351,7 +396,6 @@ static bool id_ctrl_match(const char* str, const char (&id_str)[S]) {
 
 nvme_quirks quirksForController(uint16_t vid, mn_ref_t mn, fr_ref_t fr) {
 	unsigned ret {NVME_QUIRK_NONE};
-
 	for (const auto& entry : core_quirks) {
 		auto match {true};
 		match &= !entry.vid || entry.vid == vid;

@@ -23,12 +23,16 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
+#include <kern/thread_call.h>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 
 #include "Log.hpp"
 #include "nvme.h"
 #include "nvme_quirks.hpp"
+#include "drive_profile.hpp"
+
+class IOPCIDevice;
 
 class NVMeFixPlugin {
 public:
@@ -38,14 +42,31 @@ public:
 	void deinit();
 	static NVMeFixPlugin& globalPlugin();
 
+	/* For the start guard: our own work on the SSD is done and, with ask, one more Identify is answered */
+	bool ssdAnswers(bool ask);
+	/* The status line in ioreg. Only called from its own thread call. */
+	void describe(char* text, size_t size);
+
 	explicit NVMeFixPlugin() : PM(*this) {}
 private:
 	static void processKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t);
 	static bool matchingNotificationHandler(void*, void*, IOService*, IONotifier*);
 	static bool terminatedNotificationHandler(void*, void*, IOService*, IONotifier*);
 	bool solveSymbols(KernelPatcher& kp);
+	void solveEnableRetry(KernelPatcher& kp);
+	bool validateLayout(IOService* controller);
+	bool validateRequestLayout();
+
+	/* Private IONVMeFamily layout: checked against the live class sizes once a controller exists */
+	enum Layout : uint8_t { LayoutUnchecked, LayoutValid, LayoutInvalid };
+	uint8_t requestLayout {LayoutUnchecked};
+	uint8_t controllerLayout {LayoutUnchecked};
 
 	atomic_bool solvedSymbols = false;
+	/* Set once the start guard watches this start. Nothing touches the SSD or its driver before that. */
+	atomic_bool allowed = false;
+	/* macOS shuts down or restarts: no new commands of ours */
+	atomic_bool closing = false;
 
 	IONotifier* matchingNotifier {nullptr}, * terminationNotifier {nullptr};
 
@@ -63,14 +84,6 @@ private:
 		{true},
 		{},
 		KernelPatcher::KextInfo::Unloaded
-	};
-
-	enum {
-	    ASPM_L0sAndL1EntryDisabled = 0,
-		ASPM_L0sEntryEnabled       = 1,
-		ASPM_L1EntryEnabled        = 2,
-		ASPM_L0sAndL1EntryEnabled  = 3,
-		ASPM_Mask = ASPM_L0sAndL1EntryEnabled
 	};
 
 	struct {
@@ -131,6 +144,13 @@ private:
 				"__ZN16IONVMeController13ReturnRequestEP16AppleNVMeRequest"
 			};
 			Func<bool,void*,unsigned long, unsigned long> activityTickle {};
+			Func<IOReturn,void*> EnableController {};
+			Func<bool,void*> GetPreventPolledIO {
+				"__ZN16IONVMeController18GetPreventPolledIOEv"
+			};
+			Func<void,void*,bool> SetPreventPolledIO {
+				"__ZN16IONVMeController18SetPreventPolledIOEb"
+			};
 			Func<void,void*,void*,int> FilterInterruptRequest {
 				"__ZN16IONVMeController22FilterInterruptRequestEP28IOFilterInterruptEventSource"
 			};
@@ -159,6 +179,9 @@ private:
 		} AppleNVMeRequest;
 	} kextFuncs;
 	
+	/* No IONVMeFamily object member is expected beyond this offset */
+	static constexpr int64_t MaxMemberOffset {0x4000};
+
 	struct {
 		template <typename T>
 		struct Member {
@@ -204,8 +227,18 @@ private:
 
 					/* mov reg, [reg+disp] */
 					if (dis.opcode == opcode && dis.modrm_reg == reg && dis.modrm_rm == (rm & 7) && dis.rex_b == ((rm & 8) >> 3)) {
-						offs = dis.disp.disp32 + add;
-						DBGLOG(Log::Disasm, "Offset 0x%x for %s", offs, name);
+						/* Only a register base plus a positive displacement describes a member offset */
+						int64_t disp = -1;
+						if ((dis.flags & F_MODRM) && dis.modrm_mod == 2 && (dis.flags & F_DISP32))
+							disp = static_cast<int32_t>(dis.disp.disp32);
+						else if ((dis.flags & F_MODRM) && dis.modrm_mod == 1 && (dis.flags & F_DISP8))
+							disp = static_cast<int8_t>(dis.disp.disp8);
+						if (disp <= 0 || disp + add > MaxMemberOffset) {
+							SYSLOG(Log::Disasm, "Unexpected member operand");
+							return false;
+						}
+						offs = static_cast<mach_vm_address_t>(disp + add);
+						DBGLOG(Log::Disasm, "Offset 0x%llx for %s", offs, name);
 						return true;
 					}
 
@@ -236,70 +269,136 @@ private:
 	 */
 	static constexpr int controllerSearchDepth {20};
 
+
+	enum class APSTState { Unknown, Disabled, Enabled };
+
+	/* Minimum APST idle time before a transition (Linux' default primary APST timeout) */
+	static constexpr uint64_t minIdleTimeMs {100};
+	/* The latency limit without any property */
+	static constexpr uint64_t defaultLatencyUs {100000};
+
 	struct ControllerEntry {
 		IOService* controller {nullptr};
-		bool processed {false};
+		/* Optional ps-max-latency-us-ac / ps-max-latency-us-battery overrides, UINT64_MAX when unset */
+		uint64_t ac_latency_us {UINT64_MAX};
+		uint64_t battery_latency_us {UINT64_MAX};
+		/*
+		 * Incremented whenever the controller may have lost its NVMe power settings: a power
+		 * state change of the controller, or a power state that changed without the host.
+		 * Deferred work started for an older generation is dropped. Protected by the entry lock.
+		 */
+		uint32_t generation {0};
+		/* The last APST configuration was written and read back as requested */
+		bool apstConfirmed {false};
+		APSTState apst {APSTState::Unknown};
+		unsigned apstRetries {0};
+		/* This build's extras for a drive it knows, or nullptr */
+		const DriveProfile* profile {nullptr};
+		/* The latency limit of the last APST configuration */
+		uint64_t appliedLimitUs {UINT64_MAX};
+		/* For the status line, protected by the entry lock */
+		uint32_t setsConfirmed {0}, setsFailed {0}, wakes {0};
+		/* False from the moment the controller is told to power down until it is up again */
+		atomic_bool awake;
+		/* Last power state set or observed with active PM, 0xFF when unknown */
+		uint8_t lastPS {0xFF};
+		/* An activity tickle found the entry locked; replayed when the lock is released */
+		atomic_bool tickleMissed;
+		bool processed {false}; // Protected by the registry lock.
+		bool retryIdentify {false}; // Retry on the next matching media notification.
+		bool removed {false}; // Protected by the entry lock.
 		NVMe::nvme_quirks quirks {NVMe::NVME_QUIRK_NONE};
-		uint64_t ps_max_latency_us {100000};
+		uint64_t ps_max_latency_us {defaultLatencyUs};
+		/* A property sets a limit, so the profile does not */
+		bool limitSet {false};
 		IOPMPowerState* powerStates {nullptr};
 		size_t nstates {0};
+		uint8_t operationalPS[32] {}; // Indexed by nonzero IOKit ordinal minus one.
 		IOLock* lck {nullptr};
 		IOService* pm {nullptr};
 		IOBufferMemoryDescriptor* identify {nullptr};
-		bool apste {false};
+		bool activePM {false}; // Protected by the entry lock, as is the last manual power setting.
+		bool restorePS0 {false};
 
-		bool apstAllowed() {
-			return !(quirks & NVMe::nvme_quirks::NVME_QUIRK_NO_APST) && ps_max_latency_us > 0;
+		explicit ControllerEntry(IOService* c) : controller(c), lck(IOLockAlloc()) {
+			atomic_init(&tickleMissed, false);
+			atomic_init(&awake, true);
+			controller->retain();
 		}
 
-		static void deleter(ControllerEntry* entry) {
-			assert(entry);
-
-			/* PM functions don't check for validity of entry or its members, so let's stop it early */
-			if (entry->pm) {
-				if (entry->controller)
-					entry->controller->deRegisterInterestedDriver(entry->pm);
-				entry->pm->PMstop();
-				entry->pm->release();
-			}
-			if (entry->powerStates)
-				delete[] entry->powerStates;
-			if (entry->identify)
-				entry->identify->release();
-			if (entry->lck)
-				IOLockFree(entry->lck);
-
-			delete entry;
-		}
-
-		explicit ControllerEntry(IOService* c) : controller(c) {
-			lck = IOLockAlloc();
-			assert(lck);
+		~ControllerEntry() {
+			if (powerStates)
+				delete[] powerStates;
+			if (identify)
+				identify->release();
+			if (lck)
+				IOLockFree(lck);
+			controller->release();
 		}
 	};
 
-	evector<ControllerEntry*, ControllerEntry::deleter> controllers;
+	evector<ControllerEntry*> controllers;
+	atomic_uint activePMControllers = 0;
+	/* IONVMeController::activityTickle is routed; active PM needs it to see I/O */
+	bool tickleHooked {false};
+	/* Power source for the AC/battery latency overrides: -1 unknown, 0 battery, 1 AC */
+	atomic_int onAC = -1;
+	atomic_bool powerSourceWatch = false;
+	IONotifier* powerSourceNotifier {nullptr};
+	IONotifier* powerSourceInterest {nullptr};
+	static bool powerSourcePublished(void*, void*, IOService*, IONotifier*);
+	static IOReturn powerSourceChanged(void*, void*, UInt32, IOService*, void*, vm_size_t);
+	void watchPowerSource();
+	void powerSourceUpdated();
+	void setActivePM(ControllerEntry&, bool);
+	void releaseEntry(ControllerEntry&);
 	void handleControllers();
-	void forceEnableASPM(IOService*);
+	/* Only reads: nothing in this build writes PCI configuration */
+	void reportLinkPM(IOService*);
+	/* The second chance for a controller start that fails at a wake */
+	static IOReturn wrapEnableController(void*);
+	atomic_uintptr_t retryController = 0;
+	IOPCIDevice* retryPci {nullptr};
+	uint32_t retryId {0};
+	atomic_uint enableTries = 0, enableRecovered = 0;
+	bool enableHooked {false};
+	static constexpr size_t enableSlots {512};
+	void useProfileLimit(ControllerEntry&, const NVMe::nvme_id_ctrl*);
+	static IOReturn shuttingDown(void*, void*, UInt32, IOService*, void*, vm_size_t);
+	void drain();
+	void watchEnable(ControllerEntry&, uint32_t vendor, uint32_t device);
 	void handleController(ControllerEntry&);
 	IOReturn identify(ControllerEntry&,IOBufferMemoryDescriptor*&);
-	bool enableAPST(ControllerEntry&, const NVMe::nvme_id_ctrl*);
-	IOReturn configureAPST(ControllerEntry&,const NVMe::nvme_id_ctrl*);
+	uint64_t latencyLimit(const ControllerEntry&) const;
+	bool apstAllowed(const ControllerEntry&) const;
+	APSTState applyAPST(ControllerEntry&, const NVMe::nvme_id_ctrl*);
+	IOReturn configureAPST(ControllerEntry&, const NVMe::nvme_id_ctrl*, bool& enabled, IOBufferMemoryDescriptor*);
+	IOReturn verifyAPST(ControllerEntry&, const NVMe::nvme_id_ctrl*, const IOBufferMemoryDescriptor*, bool& enabled, bool& matches);
 	IOReturn APSTenabled(ControllerEntry&, bool&);
 	IOReturn dumpAPST(ControllerEntry&, int npss);
 	IOReturn NVMeFeatures(ControllerEntry&, unsigned fid, unsigned* dword11, IOBufferMemoryDescriptor* desc,
 							 uint32_t* res, bool set);
 	ControllerEntry* entryForController(IOService*) const;
 	struct PM {
-		/**
-		 * If `apst`, initialises and enables NVMePMProxy to handle controller power state change
-		 * events in order to re-enable APST after reset.
-		 * If `!apst`, active NVMe PM is configured.
-		 */
-		bool init(ControllerEntry&,const NVMe::nvme_id_ctrl*,bool apst);
+		bool init(ControllerEntry&, const NVMe::nvme_id_ctrl*, APSTState);
+		bool updatePolicy(ControllerEntry&, const NVMe::nvme_id_ctrl*, APSTState);
+		bool settle(ControllerEntry&, const NVMe::nvme_id_ctrl*, APSTState);
+		bool refresh(ControllerEntry&, const NVMe::nvme_id_ctrl*);
+		void resetDetected(ControllerEntry&);
 		bool solveSymbols(KernelPatcher&);
 
+		/* APST retries after a failed or unconfirmed configuration, per generation: 1 s, 5 s, 30 s */
+		static constexpr unsigned maxRetries {3};
+		static uint32_t retryDelayMs(unsigned attempt) {
+			return attempt == 0 ? 1000 : attempt == 1 ? 5000 : 30000;
+		}
+		/* How long IOKit waits for a setPowerState finished by the worker */
+		static constexpr IOReturn deferredAckUs {2000000};
+
 		static constexpr unsigned idlePeriod {2}; /* seconds */
+		/* activityTickle slot (counting the two vtable header words) of macOS 10.14 to 26 */
+		static constexpr size_t legacyTickleSlot {249};
+		static constexpr size_t maxVtableSlots {1024};
 
 		static bool activityTickle(void*,unsigned long,unsigned long);
 
@@ -307,7 +406,7 @@ private:
 	private:
 		NVMeFixPlugin& plugin;
 		
-		bool initActivePM(ControllerEntry&, const NVMe::nvme_id_ctrl*);
+		bool registerPowerStates(ControllerEntry&, const NVMe::nvme_id_ctrl*);
 	} PM;
 };
 
@@ -320,12 +419,34 @@ public:
 		IOService *   whatDevice ) override;
 	
 	// Monitoring IONVMeController power state to re-enable APST
+	virtual IOReturn powerStateWillChangeTo(
+		IOPMPowerFlags  capabilities,
+		unsigned long   stateNumber,
+		IOService *     whatDevice ) override;
+
 	virtual IOReturn powerStateDidChangeTo(
 		IOPMPowerFlags  capabilities,
 		unsigned long   stateNumber,
 		IOService *     whatDevice ) override;
 
+	// A successfully initialized proxy owns the entry until its final IOKit callback returns.
 	NVMeFixPlugin::ControllerEntry* entry {nullptr};
+	void free() override;
+
+	// Deferred work. Each pending call holds a reference to the proxy, and so to the entry.
+	bool initWork();
+	bool scheduleAck(unsigned long ordinal);
+	bool scheduleRetry(uint32_t delayMs, uint32_t generation);
+	/* The APST latency limit changed: apply it at once, with a fresh set of retries */
+	bool scheduleNewLimit(uint32_t generation);
+	void applyPowerState(unsigned long ordinal);
+private:
+	thread_call_t ackCall {nullptr}, retryCall {nullptr};
+	unsigned long pendingOrdinal {0};
+	uint32_t retryGeneration {0};
+	bool newLimit {false};
+	static void ackWork(thread_call_param_t, thread_call_param_t);
+	static void retryWork(thread_call_param_t, thread_call_param_t);
 };
 
 #endif /* NVMeFixPlugin_h */

@@ -29,7 +29,7 @@ This is acidanthera's NVMeFix with changes for the Samsung 970 EVO, 970 EVO Plus
 
 **Not tested yet:** the second try at a wake never had to run on the laptop, only in the tests with a simulated SSD
 (`python3 tests/run.py`). The other drives in the list have the same controller, but nobody has tried them. The version that ran on the laptop
-had another name for the NVRAM variable; every source file compiles, but the Xcode project hasn't been built in Xcode yet.
+had another name for the NVRAM variable. This version builds with Xcode 16.4, but hasn't run on a laptop yet.
 
 **To use it,** build it like NVMeFix: open `NVMeFix.xcodeproj` with a debug [Lilu](https://github.com/acidanthera/Lilu) and
 [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) in the project folder. Then replace your NVMeFix.kext with it, and don't load both.
